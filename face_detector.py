@@ -96,15 +96,26 @@ class FaceDetector:
         detector=None,
         min_confidence: float = 0.90,
         context_scale: float = 1.5,
+        detect_width: Optional[int] = None,
     ) -> None:
-        """detector: facenet-pytorch MTCNN hoặc đối tượng có detect_faces(rgb)."""
+        """detector: facenet-pytorch MTCNN hoặc đối tượng có detect_faces(rgb).
+
+        detect_width: nếu khung rộng hơn giá trị này, MTCNN chạy trên ảnh thu nhỏ về
+        detect_width (nhanh hơn), rồi bbox và landmark được đổi về toạ độ khung GỐC;
+        crop, face_size và landmark trả về luôn theo khung gốc (crop giữ đủ chi tiết).
+        Lưu ý: min_face_size của MTCNN tính theo ảnh đã thu nhỏ.
+        None = chạy trên khung gốc (như cũ).
+        """
         if detector is None:
             from facenet_pytorch import MTCNN  # import trễ để module nhẹ khi không cần
 
             detector = MTCNN(keep_all=True)
+        if detect_width is not None and detect_width < 1:
+            raise ValueError("detect_width must be >= 1")
         self._detector = detector
         self.min_confidence = min_confidence
         self.context_scale = context_scale
+        self.detect_width = detect_width
 
     def detect(self, frame_rgb: np.ndarray) -> List[DetectedFace]:
         """Trả về các mặt đủ tin cậy, sắp xếp theo diện tích giảm dần."""
@@ -115,12 +126,21 @@ class FaceDetector:
             raise ValueError("Frame must be a non-empty uint8 RGB image")
         h_img, w_img = frame_rgb.shape[:2]
 
+        # Ảnh đưa vào MTCNN: thu nhỏ nếu cần; scale đổi toạ độ ảnh nhỏ -> khung gốc.
+        det_img, scale = frame_rgb, 1.0
+        if self.detect_width is not None and w_img > self.detect_width:
+            det_h = max(1, round(h_img * self.detect_width / w_img))
+            det_img = cv2.resize(
+                frame_rgb, (self.detect_width, det_h), interpolation=cv2.INTER_AREA
+            )
+            scale = w_img / self.detect_width
+
         faces: List[DetectedFace] = []
         if hasattr(self._detector, "detect_faces"):
-            detections = self._detector.detect_faces(frame_rgb)
+            detections = self._detector.detect_faces(det_img)
         else:
             boxes, probabilities, points = self._detector.detect(
-                frame_rgb, landmarks=True
+                det_img, landmarks=True
             )
             detections = []
             if boxes is not None and probabilities is not None:
@@ -143,14 +163,14 @@ class FaceDetector:
             confidence = float(item.get("confidence") or 0.0)
             if confidence < self.min_confidence:
                 continue
-            x, y, w, h = item["box"]
+            x, y, w, h = (float(v) * scale for v in item["box"])
             x1, y1 = max(0, int(x)), max(0, int(y))
             x2, y2 = min(w_img, int(x + w)), min(h_img, int(y + h))
             if x2 <= x1 or y2 <= y1:
                 continue
             box: Box = (x1, y1, x2 - x1, y2 - y1)
             landmarks = {
-                name: (float(px), float(py))
+                name: (float(px) * scale, float(py) * scale)
                 for name, (px, py) in item.get("keypoints", {}).items()
             }
             faces.append(
