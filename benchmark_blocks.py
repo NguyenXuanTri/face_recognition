@@ -140,7 +140,9 @@ def main() -> None:
     src.add_argument("--crops", type=Path, help="thư mục crop mặt (bỏ qua MTCNN)")
     p.add_argument("--frames-out", type=Path, default=Path("bench_frames"))
     p.add_argument("--widths", type=int, nargs="+", default=[640, 320])
-    p.add_argument("--min-face", type=int, nargs="+", default=[20, 80], help="min_face_size của MTCNN")
+    p.add_argument("--detect-widths", type=int, nargs="*", default=[320],
+                   help="phát hiện trên ảnh thu nhỏ về các độ rộng này, crop từ khung gốc")
+    p.add_argument("--min-face",type=int, nargs="+", default=[20, 80], help="min_face_size của MTCNN")
     p.add_argument("--runs", type=int, default=50)
     p.add_argument("--warmup", type=int, default=5)
     p.add_argument("--threads", type=int, default=None, help="số luồng torch + OpenCV")
@@ -208,6 +210,24 @@ def main() -> None:
                     sides = [d.face_size for d in hits]
                     env["face_px_median"] = float(np.median(sides))
                     env["crop_source"] = label
+        # Phát hiện trên ảnh thu nhỏ, crop từ khung gốc (FaceDetector.detect_width).
+        full_w, full_h = frames[0].shape[1], frames[0].shape[0]
+        for det_w in args.detect_widths:
+            if det_w >= full_w:
+                continue
+            for min_face in args.min_face:
+                detector = FaceDetector(
+                    MTCNN(keep_all=True, min_face_size=min_face), detect_width=det_w
+                )
+                found = [detector.detect_largest(f) for f in frames]
+                hits = [d for d in found if d is not None]
+                sides = [d.face_size for d in hits]
+                label = f"mtcnn_det{det_w}_crop{full_w}x{full_h}_min{min_face}"
+                detect_ms[label] = bench.run(
+                    label, detector.detect_largest, frames,
+                    note=f"phát hiện {len(hits)}/{len(found)} khung, "
+                         f"cạnh mặt trung vị {np.median(sides) if sides else 0:.0f} px",
+                )
         if not faces:
             raise SystemExit("MTCNN không phát hiện được mặt nào; chụp lại khung.")
 
