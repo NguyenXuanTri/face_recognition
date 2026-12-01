@@ -106,6 +106,46 @@ def extract_lbp_features(face_rgb: np.ndarray, feature_mode: str = "both") -> np
 # ----------------------------------------------------------------------------
 # Quality gate (Tầng 4): chạy TRƯỚC khi chấm điểm PAD
 # ----------------------------------------------------------------------------
+GATE_REASONS = ("too_small", "not_frontal", "blurry", "too_dark", "too_bright")
+
+
+def quality_check(
+    face_rgb: np.ndarray,
+    gate: Dict | None = None,
+    face_size: int | None = None,
+    landmarks: Dict | None = None,
+) -> Tuple[str | None, Dict[str, float]]:
+    """Như quality_ok nhưng trả về (lý do bị loại hoặc None, các số đo đã tính).
+
+    Lý do thuộc GATE_REASONS. Dừng ở phép kiểm tra đầu tiên không đạt (giống quality_ok),
+    nên dict số đo có thể thiếu các mục chưa tính: face_px, sharpness, brightness.
+    """
+    g = {**GATE_DEFAULTS, **(gate or {})}
+    size = face_size if face_size is not None else min(face_rgb.shape[:2])
+    metrics: Dict[str, float] = {"face_px": float(size)}
+    if size < g["min_face_px"]:
+        return "too_small", metrics
+    if landmarks is not None and not is_frontal(
+        landmarks, g["max_yaw"], g["max_roll_deg"]
+    ):
+        return "not_frontal", metrics
+    # Chuẩn hoá về cùng độ phân giải để điểm nét so sánh được giữa các khung.
+    gray = cv2.cvtColor(
+        cv2.resize(face_rgb, (128, 128), interpolation=cv2.INTER_AREA),
+        cv2.COLOR_RGB2GRAY,
+    )
+    metrics["sharpness"] = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    if metrics["sharpness"] < g["min_blur_var"]:
+        return "blurry", metrics
+    metrics["brightness"] = float(gray.mean())
+    lo, hi = g["brightness_range"]
+    if metrics["brightness"] < lo:
+        return "too_dark", metrics
+    if metrics["brightness"] > hi:
+        return "too_bright", metrics
+    return None, metrics
+
+
 def quality_ok(
     face_rgb: np.ndarray,
     gate: Dict | None = None,
@@ -114,23 +154,7 @@ def quality_ok(
 ) -> bool:
     """face_size: cạnh bbox GỐC (từ DetectedFace.face_size); nếu None thì dùng kích thước crop.
     landmarks: nếu có thì kiểm tra thêm mặt nhìn thẳng."""
-    g = {**GATE_DEFAULTS, **(gate or {})}
-    size = face_size if face_size is not None else min(face_rgb.shape[:2])
-    if size < g["min_face_px"]:
-        return False
-    if landmarks is not None and not is_frontal(
-        landmarks, g["max_yaw"], g["max_roll_deg"]
-    ):
-        return False
-    # Chuẩn hoá về cùng độ phân giải để điểm nét so sánh được giữa các khung.
-    gray = cv2.cvtColor(
-        cv2.resize(face_rgb, (128, 128), interpolation=cv2.INTER_AREA),
-        cv2.COLOR_RGB2GRAY,
-    )
-    if cv2.Laplacian(gray, cv2.CV_64F).var() < g["min_blur_var"]:
-        return False
-    lo, hi = g["brightness_range"]
-    return lo <= float(gray.mean()) <= hi
+    return quality_check(face_rgb, gate, face_size, landmarks)[0] is None
 
 
 # ----------------------------------------------------------------------------
