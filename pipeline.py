@@ -10,8 +10,9 @@ coi là tấn công. Kèm lời nhắc cho người dùng (lại gần, nhìn th
 Cấu hình mặc định là cấu hình đã chốt trên Pi (28/11/2026): khung 640x480 từ sensor 1640x1232,
 detect_width=320, min_face_size=40, gate min_face_px 80 theo khung 640, N=3 khung.
 
-Chưa gồm: motion từ landmark, nhận diện FaceNet, điều khiển khoá (các bước sau).
-Decision.best_face là crop nét nhất đã qua PAD, dùng cho nhận diện ở bước sau.
+Decision.best_face là crop nét nhất đã qua PAD; --embed đưa crop này qua FaceNet
+(face_embedder.py) khi kết quả là 'real'; --users <CSDL> nhận diện tiếp bằng face_recognizer.py.
+Chưa gồm: motion từ landmark, điều khiển khoá.
 
 Ví dụ:
     # Trên Pi (venv env2), thử trực tiếp bằng Picamera2, 5 lần thử:
@@ -143,6 +144,7 @@ class PadPipeline:
                 min_confidence=cfg.min_confidence, detect_width=cfg.detect_width,
             )
         self.detector = detector
+        self.last_result: Optional[FrameResult] = None  # khung vừa xét, để giao diện hiển thị
         self.reset()
 
     def reset(self) -> None:
@@ -151,6 +153,11 @@ class PadPipeline:
         self._seen = 0
         self._last_bbox = None
         self._timings: Counter = Counter()
+
+    @property
+    def n_collected(self) -> int:
+        """Số khung đạt gate đã gom trong lần thử đang chạy."""
+        return len(self._good)
 
     def process_frame(self, frame_rgb: np.ndarray) -> FrameResult:
         """Một khung -> (mặt, lý do bị loại, điểm). Không thay đổi trạng thái của lần thử."""
@@ -173,6 +180,7 @@ class PadPipeline:
     def push(self, frame_rgb: np.ndarray) -> Optional[Decision]:
         cfg = self.config
         result = self.process_frame(frame_rgb)
+        self.last_result = result
         self._seen += 1
         self._timings.update(result.timings_ms)
         if result.face is not None:
@@ -292,6 +300,8 @@ def main() -> None:
     p.add_argument("--detect-width", type=int, default=320, help="0 = MTCNN chạy trên khung gốc")
     p.add_argument("--min-face-size", type=int, default=40)
     p.add_argument("--no-lock", action="store_true", help="camera: không khoá AE/AWB")
+    p.add_argument("--embed", action="store_true", help="tính vector FaceNet 512 chiều khi kết quả là real")
+    p.add_argument("--users", type=Path, help="CSDL người dùng .npz (face_recognizer.py): nhận diện khi real")
     p.add_argument("--json", type=Path, help="ghi các quyết định ra file JSON")
     args = p.parse_args()
 
@@ -302,6 +312,23 @@ def main() -> None:
     )
     pipe = PadPipeline(load_pad(args.pad_model), config)
     print(f"Ngưỡng {pipe.threshold:+.4f}, gate {pipe.gate}, cấu hình {config}", flush=True)
+    recognizer = None
+    if args.users:
+        from face_recognizer import FaceRecognizer
+
+        if not args.users.is_file():
+            p.error(f"không có {args.users}")
+        recognizer = FaceRecognizer.load(args.users)
+        if not recognizer.users:
+            p.error(f"{args.users} chưa có người dùng nào")
+        if recognizer.tau is None:
+            print("CẢNH BÁO: chưa chọn ngưỡng người lạ, mọi người đều bị từ chối.")
+    embedder = None
+    if args.embed or recognizer is not None:
+        from face_embedder import FaceEmbedder
+
+        embedder = FaceEmbedder()
+        embedder.warmup()
     results = []
 
     def attempt(frames: Iterator[np.ndarray], i: int, source: str) -> bool:
@@ -311,7 +338,18 @@ def main() -> None:
             return False
         ms = (time.perf_counter() - t0) * 1e3
         print_decision(i, d, ms)
-        results.append({"source": source, "attempt": i, "total_ms": round(ms, 1), **d.summary()})
+        row = {"source": source, "attempt": i, "total_ms": round(ms, 1), **d.summary()}
+        if embedder is not None and d.label == "real":
+            t0 = time.perf_counter()
+            z = embedder.embed_decision(d)
+            row["facenet_ms"] = round((time.perf_counter() - t0) * 1e3, 1)
+            print(f"    FaceNet: vector {z.shape[0]} chiều, {row['facenet_ms']:.0f} ms", flush=True)
+            if recognizer is not None:
+                who = recognizer.identify(z)
+                row.update(identity=who.name, candidate=who.candidate, distance=round(who.distance, 4))
+                print(f"    {who.name or 'NGƯỜI LẠ'} (gần nhất {who.candidate}, d² {who.distance:.3f}, "
+                      f"tau {'chưa chọn' if who.tau is None else format(who.tau, '.3f')})", flush=True)
+        results.append(row)
         return True
 
     if args.camera:
