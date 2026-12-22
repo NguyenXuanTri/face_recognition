@@ -228,6 +228,15 @@ def main() -> None:
         p.error("cần --subject và --kind (hoặc --list-modes)")
     subject, light, dist = tag(args.subject, "subject"), tag(args.light, "light"), tag(args.dist, "dist")
     label = KINDS[args.kind]
+    if args.lock_from is not None:
+        if not args.lock_from.is_file():
+            raise SystemExit(f"Không có file --lock-from: {args.lock_from}\n"
+                             "Kiểm tra lại S và R (thư mục và tên video phải cùng một người).")
+        ref = args.lock_from.parent.name
+        if not ref.startswith(f"{subject}_") or f"_{light}_" not in ref:
+            print(f"LƯU Ý: --lock-from lấy từ video '{ref}', khác người hoặc khác ánh sáng "
+                  f"với video sắp thu ({subject}, {light}). Chỉ đúng khi bạn cố ý làm vậy "
+                  "(ví dụ buổi thu print dùng video thật của p01).")
 
     base = args.root / label / subject
     prefix = f"{subject}_{args.kind}_{light}_{dist}"
