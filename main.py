@@ -1,19 +1,23 @@
 """Màn hình trong phòng cho Luồng 2: camera ngoài cửa -> PAD -> nhận diện, tự động.
 
-Không cần bấm nút. Hệ thống quan sát camera liên tục; khi có người đứng trước cửa thì tự kiểm tra:
+Hệ thống quan sát camera liên tục; khi có người đứng trước cửa thì tự kiểm tra:
     real  + người đã đăng ký -> ĐƯỢC PHÉP MỞ CỬA
     real  + người lạ         -> từ chối
     spoof                    -> từ chối
     chưa đủ khung đạt        -> tiếp tục thử trong lúc người đó còn đứng trước camera
 Sau một kết quả, hệ thống chỉ kiểm tra lại khi người đó rời đi, hoặc sau --hold giây
 nếu người đó vẫn đứng đó (ví dụ người dùng bị từ chối nhầm). Không có --users thì chỉ kiểm tra
-thật/giả và không bao giờ cho phép mở cửa. CHƯA điều khiển khoá thật; lịch sử chỉ giữ trong bộ nhớ.
+thật/giả và không bao giờ tự cho phép mở cửa.
+Nút "Mở cửa" trên màn hình trong phòng mở cửa cho người quen chưa đăng ký (ghi "thủ công" vào lịch sử);
+nút vẫn dùng được khi camera hoặc mô hình gặp lỗi. Mọi lần mở đều đi qua DoorApp.unlock().
+Có --lock-pin thì unlock() đóng relay của khoá LY-03 trong --open-seconds giây (door_lock.py);
+không có thì chỉ hiện kết quả (chạy thử trên PC). Lịch sử chỉ giữ trong bộ nhớ.
 
 Ba luồng: luồng chính vẽ giao diện, FrameSource đọc camera, DoorWorker chạy mô hình.
 Chỉ luồng chính được gọi Tkinter; DoorWorker gửi sự kiện qua hàng đợi.
 
 Ví dụ:
-    python main.py --camera --users users.npz          # Pi, Picamera2 (venv env2)
+    python main.py --camera --users users.npz --lock-pin 17   # Pi: Picamera2 + khoá qua GPIO17
     python main.py --webcam 0 --users users.npz        # PC, để thử giao diện
     python main.py --frames <thư mục khung đầy đủ>     # phát lại một video đã thu
 """
@@ -21,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import queue
+import signal
 import threading
 import time
 import tkinter as tk
@@ -277,13 +282,15 @@ class DoorWorker(threading.Thread):
 # Giao diện
 # ----------------------------------------------------------------------------
 class DoorApp:
-    def __init__(self, root: tk.Tk, worker: DoorWorker) -> None:
-        self.root, self.worker = root, worker
+    def __init__(self, root: tk.Tk, worker: DoorWorker, door=None) -> None:
+        """door: DoorLock (door_lock.py) hoặc None = chưa nối khoá, chỉ hiện kết quả."""
+        self.root, self.worker, self.door = root, worker, door
         self.state = "loading"  # loading | watch | busy | result | dead
         self._bbox = None
         self._shown_seq = 0
         self._reset_job: Optional[str] = None
         self._closing = False
+        self._fatal: Optional[str] = None  # camera/mô hình đã dừng: nút mở cửa vẫn dùng được
 
         root.title("Khoá cửa: màn hình trong phòng")
         root.resizable(False, False)
@@ -300,6 +307,10 @@ class DoorApp:
         tk.Label(side, text="Lịch sử", font=("TkDefaultFont", 12, "bold"), anchor="w").pack(fill="x")
         self.history = tk.Listbox(side, width=40, font=("TkDefaultFont", 10), activestyle="none")
         self.history.pack(fill="both", expand=True, pady=(2, 0))
+        self.open_button = tk.Button(side, text="Mở cửa", font=("TkDefaultFont", 16, "bold"),
+                                     bg=GREEN, fg="white", activebackground=GREEN,
+                                     activeforeground="white", command=self.manual_unlock)
+        self.open_button.pack(fill="x", pady=(8, 0), ipady=6)
         self.panel = tk.Frame(root)
         self.panel.pack(fill="x")
         self.title = tk.Label(self.panel, font=("TkDefaultFont", 20, "bold"), fg="white")
@@ -324,6 +335,10 @@ class DoorApp:
 
     def _watch(self) -> None:
         self._reset_job = None
+        if self._fatal is not None:  # hết thời gian hiện kết quả: quay lại báo lỗi, không giả vờ đang theo dõi
+            self.state = "dead"
+            self._show("KHÔNG CHẠY ĐƯỢC", f"{self._fatal}\nVẫn mở cửa được bằng nút.", RED)
+            return
         self.state = "watch"
         self._show("ĐANG THEO DÕI", "Chưa có ai trước cửa.", GREY)
 
@@ -332,6 +347,35 @@ class DoorApp:
         self.history.itemconfig(0, fg=color)
         if self.history.size() > HISTORY:
             self.history.delete(HISTORY, "end")
+
+    def unlock(self, who: str) -> Optional[str]:
+        """Điểm duy nhất mở cửa (tự động hoặc bằng nút). Trả về None nếu mở được, ngược lại là lý do lỗi."""
+        if self.door is None:
+            return None  # chưa nối khoá: chỉ hiện kết quả
+        try:
+            self.door.unlock()
+        except Exception as e:  # khoá đang nghỉ, lỗi GPIO...: cửa vẫn khoá
+            return str(e)
+        return None
+
+    def _lock_failed(self, who: str, error: str) -> None:
+        self._add_history(f"LỖI KHOÁ  {who}: {error}", RED)
+        self._result("KHÔNG MỞ ĐƯỢC KHOÁ", error, RED, f"Yêu cầu mở cho: {who}")
+
+    def _lock_note(self) -> str:
+        if self.door is None:
+            return "Chưa nối khoá (chạy không có --lock-pin)."
+        return f"Khoá mở {self.door.open_seconds:g} giây."
+
+    def manual_unlock(self) -> None:
+        if self._closing:
+            return
+        error = self.unlock("thủ công")
+        if error is not None:
+            self._lock_failed("thủ công", error)
+            return
+        self._add_history("MỞ CỬA  thủ công (nút trong phòng)", GREEN)
+        self._result("ĐÃ MỞ CỬA", "Mở thủ công bằng nút trong phòng.", GREEN, self._lock_note())
 
     def _result(self, title: str, message: str, color: str, detail: str = "") -> None:
         if self._reset_job is not None:
@@ -358,6 +402,14 @@ class DoorApp:
                 self._show("ĐANG KIỂM TRA", f"Chưa kết luận được: {event[1]}", AMBER)
         elif kind == "done":
             o = event[1]
+            if o.accepted:
+                error = self.unlock(o.message)  # o.message là tên người dùng
+                if error is not None:
+                    self._lock_failed(o.message, error)
+                    return
+                self._add_history(o.log or o.title, o.color)
+                self._result(o.title, o.message, o.color, f"{self._lock_note()} | {o.detail}")
+                return
             self._add_history(o.log or o.title, o.color)
             self._result(o.title, o.message, o.color, o.detail)
         elif kind == "left":
@@ -366,10 +418,11 @@ class DoorApp:
             self._add_history(f"LỖI  {event[1]}", RED)
             self._result("LỖI", event[1], RED)
         elif kind == "fatal":
-            self.state = "dead"
+            self._fatal = event[1]
             self._bbox = None
             self._add_history(f"DỪNG  {event[1]}", RED)
-            self._show("KHÔNG CHẠY ĐƯỢC", event[1], RED)
+            if self.state != "result":
+                self._watch()
 
     def _poll_events(self) -> None:
         if self._closing:
@@ -409,10 +462,16 @@ class DoorApp:
         return canvas
 
     def close(self) -> None:
+        if self._closing:
+            return
         self._closing = True
-        self.worker.stop()
-        self.worker.join(timeout=5)  # để camera được đóng đúng cách
-        self.root.destroy()
+        try:
+            if self.door is not None:
+                self.door.close()  # ngắt relay trước tiên: cửa phải khoá khi chương trình dừng
+        finally:
+            self.worker.stop()
+            self.worker.join(timeout=5)  # để camera được đóng đúng cách
+            self.root.destroy()
 
 
 def load_models(pad_model: Path, users: Optional[Path]) -> tuple:
@@ -443,6 +502,10 @@ def main() -> None:
     p.add_argument("--hold", type=float, default=HOLD_SECONDS,
                    help="người vẫn đứng trước camera sau kết quả: kiểm tra lại sau chừng này giây")
     p.add_argument("--no-lock", action="store_true", help="Picamera2: không khoá AE/AWB")
+    p.add_argument("--lock-pin", type=int, metavar="GPIO",
+                   help="GPIO (BCM) nối IN của relay, theo sơ đồ là 17; bỏ trống = chưa nối khoá")
+    p.add_argument("--open-seconds", type=float, default=3.0, help="thời gian giữ khoá mở (tối đa 10)")
+    p.add_argument("--relay-active-low", action="store_true", help="module relay kích mức thấp")
     args = p.parse_args()
     if args.hold < MIN_GAP:
         p.error(f"--hold phải >= {MIN_GAP}")
@@ -459,9 +522,24 @@ def main() -> None:
     else:
         open_source = lambda: open_folder(args.frames)
     worker = DoorWorker(lambda: load_models(args.pad_model, args.users), open_source, hold=args.hold)
-    root = tk.Tk()
-    DoorApp(root, worker)
-    root.mainloop()
+    door = None
+    if args.lock_pin is not None:
+        from door_lock import MAX_SECONDS, DoorLock
+
+        if not 0 < args.open_seconds <= MAX_SECONDS:
+            p.error(f"--open-seconds phải trong (0, {MAX_SECONDS:g}]")
+        door = DoorLock(args.lock_pin, active_high=not args.relay_active_low,
+                        open_seconds=args.open_seconds)  # relay nhả ngay khi nhận chân GPIO
+    try:
+        root = tk.Tk()
+        app = DoorApp(root, worker, door)
+        # Ctrl+C hoặc hệ thống tắt chương trình: đóng đúng cách để relay được ngắt.
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(sig, lambda *_: root.after(0, app.close))
+        root.mainloop()
+    finally:
+        if door is not None:
+            door.close()
 
 
 if __name__ == "__main__":
