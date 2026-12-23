@@ -1,12 +1,13 @@
-"""Giao diện mở cửa (Tkinter) cho Luồng 2: camera -> PAD -> nhận diện -> kết quả.
+"""Màn hình trong phòng cho Luồng 2: camera ngoài cửa -> PAD -> nhận diện, tự động.
 
-Bấm "Mở cửa" (hoặc Enter) để bắt đầu một lượt:
+Không cần bấm nút. Hệ thống quan sát camera liên tục; khi có người đứng trước cửa thì tự kiểm tra:
     real  + người đã đăng ký -> ĐƯỢC PHÉP MỞ CỬA
     real  + người lạ         -> từ chối
     spoof                    -> từ chối
-    retry                    -> nhắc người dùng rồi tự thử lại, tối đa --max-tries lần
-Không có --users thì chỉ kiểm tra thật/giả và không bao giờ cho phép mở cửa.
-CHƯA điều khiển khoá thật: giao diện chỉ hiện kết quả.
+    chưa đủ khung đạt        -> tiếp tục thử trong lúc người đó còn đứng trước camera
+Sau một kết quả, hệ thống chỉ kiểm tra lại khi người đó rời đi, hoặc sau --hold giây
+nếu người đó vẫn đứng đó (ví dụ người dùng bị từ chối nhầm). Không có --users thì chỉ kiểm tra
+thật/giả và không bao giờ cho phép mở cửa. CHƯA điều khiển khoá thật; lịch sử chỉ giữ trong bộ nhớ.
 
 Ba luồng: luồng chính vẽ giao diện, FrameSource đọc camera, DoorWorker chạy mô hình.
 Chỉ luồng chính được gọi Tkinter; DoorWorker gửi sự kiện qua hàng đợi.
@@ -31,12 +32,16 @@ import cv2
 import numpy as np
 from PIL import Image, ImageTk
 
-from pipeline import HINTS, Decision, PadPipeline, iter_camera, iter_folder, start_picamera
+from pipeline import Decision, PadPipeline, iter_camera, iter_folder, start_picamera
 
 DEFAULT_PAD_MODEL = Path("results_pimodel/models/pad_casia_lbp.joblib")
 FPS = 15.0
-RESULT_SECONDS = 6      # sau thời gian này màn hình trở về trạng thái chờ
-RETRY_PAUSE = 1.0       # để người dùng kịp đọc lời nhắc trước lần thử tiếp
+WATCH_FPS = 5.0         # tần suất chạy MTCNN khi chờ người, để Pi không chạy hết công suất cả ngày
+ABSENT_SECONDS = 1.5    # không thấy mặt liên tục chừng này giây -> coi là người đã rời đi
+MIN_GAP = 3.0           # khoảng cách tối thiểu giữa hai kết quả, chặn thử liên tục
+HOLD_SECONDS = 10.0     # người vẫn đứng đó sau kết quả -> kiểm tra lại sau chừng này giây
+RESULT_SECONDS = 6      # màn hình giữ kết quả chừng này giây
+HISTORY = 12            # số lượt gần nhất hiện trên màn hình
 FRAME_TIMEOUT = 5.0     # camera không gửi khung mới quá lâu -> báo lỗi
 
 GREEN, RED, AMBER, BLUE, GREY = "#1b7a3d", "#b3261e", "#8a5a00", "#1f5fc7", "#444444"
@@ -46,6 +51,10 @@ Frames = Iterator[np.ndarray]
 # ----------------------------------------------------------------------------
 # Nguồn khung
 # ----------------------------------------------------------------------------
+class SourceError(RuntimeError):
+    """Camera hoặc nguồn khung không còn dùng được."""
+
+
 class FrameSource:
     """Đọc khung liên tục ở luồng riêng, chỉ giữ khung mới nhất."""
 
@@ -83,9 +92,9 @@ class FrameSource:
         with self._cond:
             ok = self._cond.wait_for(lambda: self._seq > seq or self._error, timeout)
             if self._error:
-                raise RuntimeError(self._error)
+                raise SourceError(self._error)
             if not ok:
-                raise RuntimeError("Camera không gửi khung hình mới")
+                raise SourceError("Camera không gửi khung hình mới")
             return self._seq, self._frame
 
     def close(self) -> None:
@@ -143,6 +152,7 @@ class Outcome:
     message: str
     color: str
     detail: str = ""
+    log: str = ""       # một dòng cho lịch sử
 
 
 def judge(decision: Decision, embedder=None, recognizer=None) -> Outcome:
@@ -151,46 +161,47 @@ def judge(decision: Decision, embedder=None, recognizer=None) -> Outcome:
     if not np.isnan(decision.score):
         detail += f" | PAD {decision.score:+.3f} (ngưỡng {decision.threshold:+.3f})"
     if decision.label == "retry":
-        return Outcome(False, "CHƯA KIỂM TRA ĐƯỢC", decision.hint or "Hãy thử lại.", AMBER, detail)
+        return Outcome(False, "ĐANG KIỂM TRA", decision.hint or "Chưa đủ khung đạt.", AMBER, detail)
     if decision.label != "real":
-        return Outcome(False, "TỪ CHỐI", "Nghi ngờ khuôn mặt giả mạo.", RED, detail)
+        return Outcome(False, "TỪ CHỐI", "Nghi ngờ khuôn mặt giả mạo.", RED, detail,
+                       "TỪ CHỐI  giả mạo")
     if recognizer is None:
         return Outcome(False, "MẶT THẬT", "Chưa nhận diện: chạy với --users để kiểm tra danh tính.",
-                       BLUE, detail)
+                       BLUE, detail, "MẶT THẬT  (chưa nhận diện)")
     who = recognizer.identify(embedder.embed_decision(decision))
     detail += f" | gần nhất {who.candidate}, d² {who.distance:.3f}"
     if who.tau is None:
         return Outcome(False, "TỪ CHỐI", "Chưa chọn ngưỡng người lạ (calibrate).", RED,
-                       detail + " (chưa có ngưỡng)")
+                       detail + " (chưa có ngưỡng)", "TỪ CHỐI  chưa có ngưỡng người lạ")
     detail += f" (ngưỡng {who.tau:.3f})"
     if not who.accepted:
-        return Outcome(False, "TỪ CHỐI", "Không nhận ra người dùng.", RED, detail)
-    return Outcome(True, "ĐƯỢC PHÉP MỞ CỬA", f"Xin chào {who.name}", GREEN, detail)
+        return Outcome(False, "TỪ CHỐI", "Người lạ: không khớp người dùng nào.", RED, detail,
+                       f"TỪ CHỐI  người lạ (gần {who.candidate}, d² {who.distance:.2f})")
+    return Outcome(True, "ĐƯỢC PHÉP MỞ CỬA", who.name, GREEN, detail,
+                   f"MỞ CỬA  {who.name} (d² {who.distance:.2f})")
 
 
 class DoorWorker(threading.Thread):
-    """Nạp mô hình, mở camera, rồi chờ request() để chạy từng lượt.
+    """Nạp mô hình, mở camera, rồi tự kiểm tra mỗi khi có người trước camera.
 
-    Sự kiện trong self.events: ("ready",), ("progress", đã gom, cần, bbox, lời nhắc),
-    ("retry", Outcome, lần, tối đa), ("done", Outcome), ("error", nội dung), ("fatal", nội dung).
+    Sự kiện trong self.events:
+        ("ready",), ("watch", bbox|None), ("progress", đã gom, cần, bbox, lời nhắc),
+        ("hint", lời nhắc), ("done", Outcome), ("left",), ("error", nội dung), ("fatal", nội dung).
     """
 
     def __init__(self, load_models: Callable[[], tuple], open_source: Callable[[], FrameSource],
-                 max_tries: int = 3, retry_pause: float = RETRY_PAUSE) -> None:
+                 watch_fps: float = WATCH_FPS, absent_seconds: float = ABSENT_SECONDS,
+                 min_gap: float = MIN_GAP, hold: float = HOLD_SECONDS) -> None:
         super().__init__(daemon=True)
         self._load_models, self._open_source = load_models, open_source
-        self.max_tries, self.retry_pause = max_tries, retry_pause
+        self.watch_period = 1.0 / watch_fps
+        self.absent_seconds, self.min_gap, self.hold = absent_seconds, min_gap, hold
         self.events: queue.Queue = queue.Queue()
         self.source: Optional[FrameSource] = None
-        self._request = threading.Event()
         self._quit = threading.Event()
-
-    def request(self) -> None:
-        self._request.set()
 
     def stop(self) -> None:
         self._quit.set()
-        self._request.set()
 
     def run(self) -> None:
         try:
@@ -198,51 +209,68 @@ class DoorWorker(threading.Thread):
             if self._quit.is_set():
                 return
             self.source = self._open_source()
-            pipe.process_frame(self.source.wait_newer(0)[1])  # khởi động MTCNN, bỏ kết quả
             self.events.put(("ready",))
-            while True:
-                self._request.wait()
-                self._request.clear()
-                if self._quit.is_set():
-                    return
-                try:
-                    outcome = self._attempt(pipe, embedder, recognizer)
-                except Exception as e:  # lỗi giữa lượt: không mở cửa, lượt sau vẫn dùng được
-                    self.events.put(("error", str(e)))
-                else:
-                    if outcome is not None:
-                        self.events.put(("done", outcome))
+            self._loop(pipe, embedder, recognizer)
         except (Exception, SystemExit) as e:  # start_picamera báo lỗi bằng SystemExit
             self.events.put(("fatal", str(e)))
         finally:
             if self.source is not None:
                 self.source.close()
 
-    def _attempt(self, pipe: PadPipeline, embedder, recognizer) -> Optional[Outcome]:
-        for i in range(1, self.max_tries + 1):
-            decision = self._collect(pipe)
-            if decision is None:
-                return None
-            outcome = judge(decision, embedder, recognizer)
-            if decision.label != "retry" or i == self.max_tries:
-                return outcome
-            self.events.put(("retry", outcome, i, self.max_tries))
-            if self._quit.wait(self.retry_pause):
-                return None
-        return None
+    def _loop(self, pipe: PadPipeline, embedder, recognizer) -> None:
+        seq = 0
+        last_seen = 0.0          # lần cuối thấy mặt khi đang chờ người rời đi
+        result_at = None         # thời điểm có kết quả gần nhất; None = đang chờ người mới
+        last_check = 0.0
+        while not self._quit.is_set():
+            # Chờ người: chỉ chạy MTCNN WATCH_FPS lần mỗi giây.
+            if self._quit.wait(max(0.0, last_check + self.watch_period - time.monotonic())):
+                return
+            seq, frame = self.source.wait_newer(seq)
+            last_check = now = time.monotonic()
+            face = pipe.detector.detect_largest(frame)
+            self.events.put(("watch", face.bbox if face else None))
+            if result_at is not None:  # vừa có kết quả: chờ người rời đi hoặc hết thời gian giữ
+                if face is None:
+                    if now - last_seen >= self.absent_seconds and now - result_at >= self.min_gap:
+                        result_at = None
+                        self.events.put(("left",))
+                    continue
+                last_seen = now
+                if now - result_at < self.hold:
+                    continue
+                result_at = None  # vẫn đứng đó sau thời gian giữ: kiểm tra lại
+            if face is None:
+                continue
+            try:
+                seq, decision = self._collect(pipe, seq)
+                if decision is None:
+                    return
+                outcome = judge(decision, embedder, recognizer)
+            except SourceError:
+                raise  # camera hỏng: không thử tiếp
+            except Exception as e:  # lỗi trong một lượt: không mở cửa, lượt sau vẫn chạy
+                self.events.put(("error", str(e)))
+                result_at = last_seen = time.monotonic()
+                continue
+            if decision.label == "retry":  # chưa kết luận: không ghi lịch sử, thử tiếp nếu người còn đó
+                if decision.reason != "no_face":
+                    self.events.put(("hint", outcome.message))
+                continue
+            self.events.put(("done", outcome))
+            result_at = last_seen = time.monotonic()
 
-    def _collect(self, pipe: PadPipeline) -> Optional[Decision]:
-        pipe.reset()
-        seq = self.source.latest()[0]  # chỉ dùng khung chụp sau khi bấm nút
+    def _collect(self, pipe: PadPipeline, seq: int) -> Tuple[int, Optional[Decision]]:
+        pipe.reset()  # chỉ dùng các khung chụp sau khi thấy mặt
         while not self._quit.is_set():
             seq, frame = self.source.wait_newer(seq)
             decision = pipe.push(frame)
             if decision is not None:
-                return decision
+                return seq, decision
             last = pipe.last_result
             self.events.put(("progress", pipe.n_collected, pipe.config.n_good,
-                             last.face.bbox if last.face else None, HINTS.get(last.reason)))
-        return None
+                             last.face.bbox if last.face else None, None))
+        return seq, None
 
 
 # ----------------------------------------------------------------------------
@@ -251,33 +279,35 @@ class DoorWorker(threading.Thread):
 class DoorApp:
     def __init__(self, root: tk.Tk, worker: DoorWorker) -> None:
         self.root, self.worker = root, worker
-        self.state = "loading"  # loading | idle | busy | dead
+        self.state = "loading"  # loading | watch | busy | result | dead
         self._bbox = None
         self._shown_seq = 0
         self._reset_job: Optional[str] = None
         self._closing = False
 
-        root.title("Khoá cửa nhận diện khuôn mặt")
+        root.title("Khoá cửa: màn hình trong phòng")
         root.resizable(False, False)
         # Thu nhỏ khung xem trước trên màn hình thấp (ví dụ 800x480).
-        self.view_h = max(200, min(480, root.winfo_screenheight() - 300))
+        self.view_h = max(200, min(480, root.winfo_screenheight() - 330))
         self.view_w = self.view_h * 4 // 3
         self._blank = ImageTk.PhotoImage(Image.new("RGB", (self.view_w, self.view_h), "#202020"))
-        self.view = tk.Label(root, image=self._blank, bd=0)
-        self.view.pack()
+        top = tk.Frame(root)
+        top.pack()
+        self.view = tk.Label(top, image=self._blank, bd=0)
+        self.view.pack(side="left")
+        side = tk.Frame(top, width=300)
+        side.pack(side="left", fill="y", padx=8)
+        tk.Label(side, text="Lịch sử", font=("TkDefaultFont", 12, "bold"), anchor="w").pack(fill="x")
+        self.history = tk.Listbox(side, width=40, font=("TkDefaultFont", 10), activestyle="none")
+        self.history.pack(fill="both", expand=True, pady=(2, 0))
         self.panel = tk.Frame(root)
         self.panel.pack(fill="x")
         self.title = tk.Label(self.panel, font=("TkDefaultFont", 20, "bold"), fg="white")
         self.title.pack(fill="x", pady=(8, 0))
-        self.message = tk.Label(self.panel, font=("TkDefaultFont", 13), fg="white",
-                                wraplength=self.view_w - 20)
+        self.message = tk.Label(self.panel, font=("TkDefaultFont", 13), fg="white", wraplength=900)
         self.message.pack(fill="x", pady=(0, 8))
-        self.detail = tk.Label(root, font=("TkDefaultFont", 9), wraplength=self.view_w - 20)
-        self.detail.pack(fill="x", pady=(4, 0))
-        self.button = tk.Button(root, text="Mở cửa", font=("TkDefaultFont", 16, "bold"),
-                                state="disabled", command=self.start_attempt)
-        self.button.pack(fill="x", padx=10, pady=8, ipady=4)
-        root.bind("<Return>", lambda _e: self.start_attempt())
+        self.detail = tk.Label(root, font=("TkDefaultFont", 9), wraplength=900)
+        self.detail.pack(fill="x", pady=4)
         root.protocol("WM_DELETE_WINDOW", self.close)
 
         self._show("ĐANG KHỞI ĐỘNG", "Đang nạp mô hình và mở camera...", GREY)
@@ -292,54 +322,54 @@ class DoorApp:
         self.message.configure(text=message)
         self.detail.configure(text=detail)
 
-    def _idle(self) -> None:
-        self._cancel_reset()
-        self.state = "idle"
-        self.button.configure(state="normal")
-        self._show("SẴN SÀNG", "Đứng trước camera rồi bấm Mở cửa.", GREY)
+    def _watch(self) -> None:
+        self._reset_job = None
+        self.state = "watch"
+        self._show("ĐANG THEO DÕI", "Chưa có ai trước cửa.", GREY)
 
-    def _cancel_reset(self) -> None:
+    def _add_history(self, text: str, color: str) -> None:
+        self.history.insert(0, f"{time.strftime('%H:%M:%S')}  {text}")
+        self.history.itemconfig(0, fg=color)
+        if self.history.size() > HISTORY:
+            self.history.delete(HISTORY, "end")
+
+    def _result(self, title: str, message: str, color: str, detail: str = "") -> None:
         if self._reset_job is not None:
             self.root.after_cancel(self._reset_job)
-            self._reset_job = None
-
-    def start_attempt(self) -> None:
-        if self.state != "idle":
-            return
-        self._cancel_reset()
-        self.state = "busy"
-        self.button.configure(state="disabled")
-        self._show("ĐANG KIỂM TRA", "Hãy nhìn thẳng vào camera và giữ yên.", BLUE)
-        self.worker.request()
-
-    def _finish(self, title: str, message: str, color: str, detail: str = "") -> None:
-        self._bbox = None
+        self.state = "result"
         self._show(title, message, color, detail)
-        self.state = "idle"  # có thể bấm lượt mới ngay, không cần chờ
-        self.button.configure(state="normal")
-        self._reset_job = self.root.after(RESULT_SECONDS * 1000, self._idle)
+        self._reset_job = self.root.after(RESULT_SECONDS * 1000, self._watch)
 
     def _handle(self, event: tuple) -> None:
         kind = event[0]
         if kind == "ready":
-            self._idle()
+            self._watch()
+        elif kind == "watch":
+            self._bbox = event[1]
+            if self.state == "busy" and event[1] is None:  # người đã đi trước khi có kết luận
+                self._watch()
         elif kind == "progress":
-            _, good, need, self._bbox, hint = event
-            self._show("ĐANG KIỂM TRA", hint or "Hãy giữ yên.", BLUE, f"Khung đạt {good}/{need}")
-        elif kind == "retry":
-            _, o, i, total = event
-            self._bbox = None
-            self._show("ĐANG THỬ LẠI", o.message, o.color, f"Lần {i}/{total} | {o.detail}")
+            _, good, need, self._bbox, _ = event
+            if self.state != "result":
+                self.state = "busy"
+                self._show("ĐANG KIỂM TRA", "Có người trước cửa.", BLUE, f"Khung đạt {good}/{need}")
+        elif kind == "hint":
+            if self.state != "result":
+                self._show("ĐANG KIỂM TRA", f"Chưa kết luận được: {event[1]}", AMBER)
         elif kind == "done":
             o = event[1]
-            self._finish(o.title, o.message, o.color, o.detail)
+            self._add_history(o.log or o.title, o.color)
+            self._result(o.title, o.message, o.color, o.detail)
+        elif kind == "left":
+            pass  # màn hình tự trở về sau RESULT_SECONDS
         elif kind == "error":
-            self._finish("LỖI", event[1], RED)
+            self._add_history(f"LỖI  {event[1]}", RED)
+            self._result("LỖI", event[1], RED)
         elif kind == "fatal":
             self.state = "dead"
             self._bbox = None
-            self.button.configure(state="disabled")
-            self._show("KHÔNG KHỞI ĐỘNG ĐƯỢC", event[1], RED)
+            self._add_history(f"DỪNG  {event[1]}", RED)
+            self._show("KHÔNG CHẠY ĐƯỢC", event[1], RED)
 
     def _poll_events(self) -> None:
         if self._closing:
@@ -363,7 +393,10 @@ class DoorApp:
         self.root.after(int(1000 / FPS), self._refresh_view)
 
     def _render(self, frame: np.ndarray) -> np.ndarray:
-        """Vừa khung xem trước (giữ tỉ lệ), vẽ khung mặt, lật gương. Không đụng khung đưa vào PAD."""
+        """Vừa khung xem trước (giữ tỉ lệ) và vẽ khung mặt. Không đụng khung đưa vào PAD.
+
+        Không lật gương: màn hình ở trong phòng, người xem không phải người đứng trước camera.
+        """
         h, w = frame.shape[:2]
         s = min(self.view_w / w, self.view_h / h)
         img = cv2.resize(frame, (max(1, round(w * s)), max(1, round(h * s))))
@@ -372,7 +405,7 @@ class DoorApp:
             cv2.rectangle(img, (x, y), (x + bw, y + bh), (80, 170, 255), 2)
         canvas = np.full((self.view_h, self.view_w, 3), 32, dtype=np.uint8)
         y0, x0 = (self.view_h - img.shape[0]) // 2, (self.view_w - img.shape[1]) // 2
-        canvas[y0:y0 + img.shape[0], x0:x0 + img.shape[1]] = img[:, ::-1]
+        canvas[y0:y0 + img.shape[0], x0:x0 + img.shape[1]] = img
         return canvas
 
     def close(self) -> None:
@@ -407,11 +440,12 @@ def main() -> None:
     src.add_argument("--frames", type=Path, help="phát lại một thư mục khung đầy đủ")
     p.add_argument("--pad-model", type=Path, default=DEFAULT_PAD_MODEL, help="mặc định: %(default)s")
     p.add_argument("--users", type=Path, help="CSDL người dùng .npz (face_recognizer.py)")
-    p.add_argument("--max-tries", type=int, default=3, help="số lần tự thử lại khi chưa đủ khung đạt")
+    p.add_argument("--hold", type=float, default=HOLD_SECONDS,
+                   help="người vẫn đứng trước camera sau kết quả: kiểm tra lại sau chừng này giây")
     p.add_argument("--no-lock", action="store_true", help="Picamera2: không khoá AE/AWB")
     args = p.parse_args()
-    if args.max_tries < 1:
-        p.error("--max-tries phải >= 1")
+    if args.hold < MIN_GAP:
+        p.error(f"--hold phải >= {MIN_GAP}")
     for path in (args.pad_model, args.users):
         if path is not None and not path.is_file():
             p.error(f"không có file {path}")
@@ -424,7 +458,7 @@ def main() -> None:
         open_source = lambda: open_webcam(args.webcam)
     else:
         open_source = lambda: open_folder(args.frames)
-    worker = DoorWorker(lambda: load_models(args.pad_model, args.users), open_source, args.max_tries)
+    worker = DoorWorker(lambda: load_models(args.pad_model, args.users), open_source, hold=args.hold)
     root = tk.Tk()
     DoorApp(root, worker)
     root.mainloop()
