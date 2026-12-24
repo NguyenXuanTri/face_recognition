@@ -10,16 +10,17 @@ nếu người đó vẫn đứng đó (ví dụ người dùng bị từ chối
 thật/giả và không bao giờ tự cho phép mở cửa.
 Nút "Mở cửa" trên màn hình trong phòng mở cửa cho người quen chưa đăng ký (ghi "thủ công" vào lịch sử);
 nút vẫn dùng được khi camera hoặc mô hình gặp lỗi. Mọi lần mở đều đi qua DoorApp.unlock().
-Có --lock-pin thì unlock() đóng relay của khoá LY-03 trong --open-seconds giây (door_lock.py);
-không có thì chỉ hiện kết quả (chạy thử trên PC). Lịch sử chỉ giữ trong bộ nhớ.
+unlock() đóng relay của khoá LY-03 qua GPIO17 (--lock-pin) trong --open-seconds giây (door_lock.py).
+Không điều khiển được GPIO thì chương trình báo lỗi và dừng, không lặng lẽ chạy mà không có khoá;
+chạy thử trên PC (không có GPIO) thì thêm --no-door-lock. Lịch sử chỉ giữ trong bộ nhớ.
 
 Ba luồng: luồng chính vẽ giao diện, FrameSource đọc camera, DoorWorker chạy mô hình.
 Chỉ luồng chính được gọi Tkinter; DoorWorker gửi sự kiện qua hàng đợi.
 
 Ví dụ:
-    python main.py --camera --users users.npz --lock-pin 17   # Pi: Picamera2 + khoá qua GPIO17
-    python main.py --webcam 0 --users users.npz        # PC, để thử giao diện
-    python main.py --frames <thư mục khung đầy đủ>     # phát lại một video đã thu
+    python main.py --camera --users users.npz                    # Pi: Picamera2 + khoá qua GPIO17
+    python main.py --webcam 0 --users users.npz --no-door-lock   # PC, để thử giao diện
+    python main.py --frames <thư mục khung đầy đủ> --no-door-lock   # phát lại một video đã thu
 """
 from __future__ import annotations
 
@@ -364,7 +365,7 @@ class DoorApp:
 
     def _lock_note(self) -> str:
         if self.door is None:
-            return "Chưa nối khoá (chạy không có --lock-pin)."
+            return "Không điều khiển khoá (chạy với --no-door-lock)."
         return f"Khoá mở {self.door.open_seconds:g} giây."
 
     def manual_unlock(self) -> None:
@@ -502,8 +503,10 @@ def main() -> None:
     p.add_argument("--hold", type=float, default=HOLD_SECONDS,
                    help="người vẫn đứng trước camera sau kết quả: kiểm tra lại sau chừng này giây")
     p.add_argument("--no-lock", action="store_true", help="Picamera2: không khoá AE/AWB")
-    p.add_argument("--lock-pin", type=int, metavar="GPIO",
-                   help="GPIO (BCM) nối IN của relay, theo sơ đồ là 17; bỏ trống = chưa nối khoá")
+    p.add_argument("--lock-pin", type=int, default=17, metavar="GPIO",
+                   help="GPIO (BCM) nối IN của relay (mặc định %(default)s = chân vật lý 11)")
+    p.add_argument("--no-door-lock", action="store_true",
+                   help="không điều khiển khoá, chỉ hiện kết quả (chạy thử trên PC)")
     p.add_argument("--open-seconds", type=float, default=3.0, help="thời gian giữ khoá mở (tối đa 10)")
     p.add_argument("--relay-active-low", action="store_true", help="module relay kích mức thấp")
     args = p.parse_args()
@@ -523,13 +526,22 @@ def main() -> None:
         open_source = lambda: open_folder(args.frames)
     worker = DoorWorker(lambda: load_models(args.pad_model, args.users), open_source, hold=args.hold)
     door = None
-    if args.lock_pin is not None:
-        from door_lock import MAX_SECONDS, DoorLock
-
+    if not args.no_door_lock:
+        try:
+            from door_lock import MAX_SECONDS, DoorLock
+        except ImportError as e:
+            p.error(f"thiếu door_lock.py cạnh main.py ({e})")
         if not 0 < args.open_seconds <= MAX_SECONDS:
             p.error(f"--open-seconds phải trong (0, {MAX_SECONDS:g}]")
-        door = DoorLock(args.lock_pin, active_high=not args.relay_active_low,
-                        open_seconds=args.open_seconds)  # relay nhả ngay khi nhận chân GPIO
+        try:
+            door = DoorLock(args.lock_pin, active_high=not args.relay_active_low,
+                            open_seconds=args.open_seconds)  # relay nhả ngay khi nhận chân GPIO
+        except ImportError:
+            p.error("không có thư viện gpiozero: trên Pi chạy 'sudo apt install python3-gpiozero "
+                    "python3-lgpio'; trên PC thêm --no-door-lock")
+        except Exception as e:  # không phải Pi, chân GPIO đang bị chương trình khác giữ...
+            p.error(f"không điều khiển được GPIO{args.lock_pin}: {e}. "
+                    "Kiểm tra lại chân, hoặc thêm --no-door-lock để chạy không có khoá")
     try:
         root = tk.Tk()
         app = DoorApp(root, worker, door)
