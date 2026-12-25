@@ -42,6 +42,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--wider", type=Path, metavar="ROOT",
                         help="Đánh giá WIDER FACE ở 640x480, 320x240 và 160x120.")
     parser.add_argument("--limit", type=int, help="Giới hạn số ảnh WIDER để chạy thử.")
+    parser.add_argument("--speed-csv", type=Path, metavar="FILE",
+                        help="Lưu riêng bảng tốc độ FaceDetector.detect() trên WIDER.")
     parser.add_argument(
         "--gt-csv",
         help="CSV ground truth gồm image,x,y,w,h để đánh giá bbox.",
@@ -64,12 +66,16 @@ def parse_args() -> argparse.Namespace:
             parser.error("--wider sử dụng ảnh và nhãn trong ROOT, không kèm images hay --gt-csv.")
         if args.limit is not None and args.limit < 1:
             parser.error("--limit phải >= 1.")
+    elif args.speed_csv:
+        parser.error("--speed-csv chỉ dùng với --wider.")
     elif not args.images or args.limit is not None:
         parser.error("Cần đường dẫn ảnh hoặc --wider ROOT. --limit chỉ dùng với --wider.")
     if args.runs is None:
         args.runs = 1 if args.wider else 30
     if not args.output:
         args.output = "wider_accuracy.csv" if args.wider else "benchmark_results.csv"
+    if args.speed_csv and args.speed_csv.resolve() == Path(args.output).resolve():
+        parser.error("--speed-csv và --output phải là hai tệp khác nhau.")
     return args
 
 
@@ -263,6 +269,7 @@ def benchmark_wider(args: argparse.Namespace) -> None:
     detectors = {w: FaceDetector(model, detect_width=w, min_confidence=0.90)
                  for w in (640, 320, 160)}
     totals = {w: [0, 0, 0] for w in detectors}
+    timings = {w: [] for w in detectors}
     print(f"WIDER FACE: {len(names)}/{len(annotations)} ảnh, IoU={args.iou_threshold}, "
           "confidence=0.90, min_face_size=40", flush=True)
     for index, name in enumerate(names, 1):
@@ -270,8 +277,10 @@ def benchmark_wider(args: argparse.Namespace) -> None:
         frame, boxes = letterbox(read_image_rgb(images / name), valid + ignored)
         n = len(valid)
         for width, detector in detectors.items():
-            faces, _ = time_function(lambda: detector.detect(frame),
-                                     args.warmup if index == 1 else 0, args.runs)
+            faces, times = time_function(lambda: detector.detect(frame),
+                                         args.warmup if index == 1 else 0, args.runs)
+            if args.speed_csv:
+                timings[width].extend(times)
             tp, fp, fn, _ = match_boxes([f.bbox for f in faces], boxes[:n],
                                         args.iou_threshold, boxes[n:])
             totals[width][0] += tp
@@ -297,6 +306,20 @@ def benchmark_wider(args: argparse.Namespace) -> None:
             writer.writerow(row)
             print(" | ".join(map(str, row)))
     print(f"Đã lưu bảng đánh giá: {output.resolve()}")
+
+    if args.speed_csv:
+        args.speed_csv.parent.mkdir(parents=True, exist_ok=True)
+        with args.speed_csv.open("w", newline="", encoding="utf-8-sig") as file:
+            writer = csv.writer(file)
+            writer.writerow(["Độ phân giải", "Số ảnh", "Số lượt đo", "Trung bình (ms)",
+                             "Trung vị (ms)", "P95 (ms)", "FPS", "Giảm thời gian (%)"])
+            baseline = np.mean(timings[640])
+            for width, times in timings.items():
+                mean, median, p95, fps = summarize(times)
+                reduction = 100 * (1 - mean / baseline) if baseline else 0.0
+                writer.writerow([f"{width}x{width * 3 // 4}", len(names), len(times),
+                                 *[f"{v:.2f}" for v in (mean, median, p95, fps, reduction)]])
+        print(f"Đã lưu bảng tốc độ: {args.speed_csv.resolve()}")
 
 
 def main() -> None:
