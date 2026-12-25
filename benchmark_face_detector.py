@@ -1,5 +1,10 @@
 """Benchmark FaceDetector trên nhiều ảnh.
 
+WIDER FACE Validation (một bảng tổng hợp, không phải AP chính thức):
+    python benchmark_face_detector.py --wider dataset/WIDER_FACE
+Thư mục gốc chứa WIDER_val/images và wider_face_split/wider_face_val_bbx_gt.txt.
+Thêm --limit 10 để chạy thử trên 10 ảnh đầu.
+
 Ground-truth CSV (nếu có) cần các cột:
     image,x,y,w,h
 
@@ -31,9 +36,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "images",
-        nargs="+",
+        nargs="*",
         help="Một hoặc nhiều file ảnh, hoặc thư mục ảnh (quét đệ quy).",
     )
+    parser.add_argument("--wider", type=Path, metavar="ROOT",
+                        help="Đánh giá WIDER FACE ở 640x480, 320x240 và 160x120.")
+    parser.add_argument("--limit", type=int, help="Giới hạn số ảnh WIDER để chạy thử.")
     parser.add_argument(
         "--gt-csv",
         help="CSV ground truth gồm image,x,y,w,h để đánh giá bbox.",
@@ -45,13 +53,24 @@ def parse_args() -> argparse.Namespace:
         help="Ngưỡng IoU để ghép dự đoán với ground truth (mặc định: 0.5).",
     )
     parser.add_argument("--warmup", type=int, default=3)
-    parser.add_argument("--runs", type=int, default=30)
+    parser.add_argument("--runs", type=int, help="Số lần đo/ảnh (WIDER: 1, thường: 30).")
     parser.add_argument(
         "--output",
-        default="benchmark_results.csv",
-        help="File CSV lưu thời gian benchmark theo từng ảnh.",
+        help="CSV tổng hợp WIDER hoặc CSV thời gian từng ảnh ở chế độ thường.",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.wider:
+        if args.images or args.gt_csv:
+            parser.error("--wider sử dụng ảnh và nhãn trong ROOT, không kèm images hay --gt-csv.")
+        if args.limit is not None and args.limit < 1:
+            parser.error("--limit phải >= 1.")
+    elif not args.images or args.limit is not None:
+        parser.error("Cần đường dẫn ảnh hoặc --wider ROOT. --limit chỉ dùng với --wider.")
+    if args.runs is None:
+        args.runs = 1 if args.wider else 30
+    if not args.output:
+        args.output = "wider_accuracy.csv" if args.wider else "benchmark_results.csv"
+    return args
 
 
 def collect_images(inputs: Sequence[str]) -> List[Path]:
@@ -139,7 +158,8 @@ def box_iou(a: Box, b: Box) -> float:
 
 
 def match_boxes(
-    predictions: Sequence[Box], targets: Sequence[Box], threshold: float
+    predictions: Sequence[Box], targets: Sequence[Box], threshold: float,
+    ignored: Sequence[Box] = (),
 ) -> Tuple[int, int, int, List[float]]:
     """Ghép greedy theo IoU cao nhất; mỗi prediction/target chỉ ghép một lần."""
     candidates = []
@@ -159,7 +179,11 @@ def match_boxes(
             matched_ious.append(overlap)
 
     tp = len(matched_ious)
-    fp = len(predictions) - tp
+    # Ưu tiên ghép mặt hợp lệ. Bỏ qua dự đoán còn lại trùng vùng invalid.
+    fp = sum(
+        1 for i, pred in enumerate(predictions)
+        if i not in used_predictions and not any(box_iou(pred, b) >= threshold for b in ignored)
+    )
     fn = len(targets) - tp
     return tp, fp, fn, matched_ious
 
@@ -172,12 +196,119 @@ def print_timing(label: str, times: Sequence[float]) -> None:
     )
 
 
+def load_wider(path: Path) -> Dict[str, Tuple[List[Box], List[Box]]]:
+    """Giữ đường dẫn tương đối theo sự kiện và tách các nhãn invalid."""
+    lines = [s.strip() for s in path.read_text(encoding="utf-8-sig").splitlines() if s.strip()]
+    annotations = {}
+    i = 0
+    while i < len(lines):
+        name = lines[i]
+        if not name.lower().endswith(".jpg") or name in annotations or i + 1 >= len(lines):
+            raise ValueError(f"{path}: mục ảnh không hợp lệ tại {name!r}")
+        count = int(lines[i + 1])
+        i += 2
+        if count < 0 or i + count > len(lines):
+            raise ValueError(f"{name}: số nhãn không hợp lệ hoặc thiếu dòng.")
+        valid, ignored = [], []
+        for line in lines[i:i + count]:
+            fields = list(map(int, line.split()))
+            if len(fields) != 10:
+                raise ValueError(f"{name}: cần 10 trường WIDER, nhận được {line!r}")
+            x, y, w, h = fields[:4]
+            if w > 0 and h > 0:
+                (ignored if fields[7] else valid).append((x, y, w, h))
+        i += count
+        # Một số bản nhãn có dòng toàn số 0 sau ảnh không có mặt.
+        if count == 0 and i < len(lines) and set(lines[i].split()) == {"0"}:
+            i += 1
+        annotations[name] = valid, ignored
+    if not annotations:
+        raise ValueError(f"Không tìm thấy nhãn trong {path}")
+    return annotations
+
+
+def letterbox(rgb: np.ndarray, boxes: Sequence[Box]):
+    """Đưa ảnh và nhãn về cùng khung 640x480, không kéo méo ảnh."""
+    height, width = rgb.shape[:2]
+    scale = min(640 / width, 480 / height)
+    w, h = max(1, round(width * scale)), max(1, round(height * scale))
+    left, top = (640 - w) // 2, (480 - h) // 2
+    frame = np.zeros((480, 640, 3), dtype=np.uint8)
+    frame[top:top+h, left:left+w] = cv2.resize(
+        rgb, (w, h), interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR
+    )
+    # Giữ tọa độ thực để mặt nhỏ không biến mất khi làm tròn.
+    scaled = [(left + x*w/width, top + y*h/height, bw*w/width, bh*h/height)
+              for x, y, bw, bh in boxes]
+    return frame, scaled
+
+
+def benchmark_wider(args: argparse.Namespace) -> None:
+    root = args.wider
+    images = root / "WIDER_val" / "images"
+    labels = root / "wider_face_split" / "wider_face_val_bbx_gt.txt"
+    for path in (images, labels):
+        if not path.exists():
+            raise SystemExit(f"Thiếu dữ liệu WIDER FACE: {path}")
+    annotations = load_wider(labels)
+    names = list(annotations)[:args.limit]
+    for name in names:
+        if not (images / name).is_file():
+            raise SystemExit(f"Thiếu ảnh có trong nhãn: {images / name}")
+
+    from facenet_pytorch import MTCNN
+
+    model = MTCNN(keep_all=True, min_face_size=40, device="cpu")
+    # FaceDetector tự thu nhỏ và trả bbox về hệ tọa độ 640x480.
+    detectors = {w: FaceDetector(model, detect_width=w, min_confidence=0.90)
+                 for w in (640, 320, 160)}
+    totals = {w: [0, 0, 0] for w in detectors}
+    print(f"WIDER FACE: {len(names)}/{len(annotations)} ảnh, IoU={args.iou_threshold}, "
+          "confidence=0.90, min_face_size=40", flush=True)
+    for index, name in enumerate(names, 1):
+        valid, ignored = annotations[name]
+        frame, boxes = letterbox(read_image_rgb(images / name), valid + ignored)
+        n = len(valid)
+        for width, detector in detectors.items():
+            faces, _ = time_function(lambda: detector.detect(frame),
+                                     args.warmup if index == 1 else 0, args.runs)
+            tp, fp, fn, _ = match_boxes([f.bbox for f in faces], boxes[:n],
+                                        args.iou_threshold, boxes[n:])
+            totals[width][0] += tp
+            totals[width][1] += fp
+            totals[width][2] += fn
+        if index % 50 == 0 or index == len(names):
+            print(f"Đã xử lý {index}/{len(names)} ảnh", flush=True)
+
+    output = Path(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("w", newline="", encoding="utf-8-sig") as file:
+        writer = csv.writer(file)
+        header = ["Độ phân giải", "Số ảnh", "TP", "FP", "FN",
+                  "Precision (%)", "Recall (%)", "F1-score (%)"]
+        writer.writerow(header)
+        print(" | ".join(header))
+        for width, (tp, fp, fn) in totals.items():
+            precision = tp / (tp + fp) if tp + fp else 0.0
+            recall = tp / (tp + fn) if tp + fn else 0.0
+            f1 = 2 * tp / (2 * tp + fp + fn) if 2 * tp + fp + fn else 0.0
+            row = [f"{width}x{width * 3 // 4}", len(names), tp, fp, fn,
+                   f"{100*precision:.2f}", f"{100*recall:.2f}", f"{100*f1:.2f}"]
+            writer.writerow(row)
+            print(" | ".join(map(str, row)))
+    print(f"Đã lưu bảng đánh giá: {output.resolve()}")
+
+
 def main() -> None:
     args = parse_args()
     if args.runs < 1 or args.warmup < 0:
         raise ValueError("--runs phải >= 1 và --warmup phải >= 0.")
     if not 0 < args.iou_threshold <= 1:
         raise ValueError("--iou-threshold phải nằm trong khoảng (0, 1].")
+
+    if args.wider:
+        benchmark_wider(args)
+        return
 
     image_paths = collect_images(args.images)
     if not image_paths:
